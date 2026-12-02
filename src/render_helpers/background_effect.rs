@@ -11,6 +11,7 @@ use crate::niri_render_elements;
 use crate::render_helpers::blur::BlurOptions;
 use crate::render_helpers::damage::ExtraDamage;
 use crate::render_helpers::framebuffer_effect::{FramebufferEffect, FramebufferEffectElement};
+use crate::render_helpers::glass::{shapes_from_rects, GlassShape};
 use crate::render_helpers::xray::{XrayElement, XrayPos};
 use crate::render_helpers::RenderCtx;
 use crate::utils::region::TransformedRegion;
@@ -28,22 +29,34 @@ pub struct BackgroundEffect {
     corner_radius: CornerRadius,
     blur_config: niri_config::Blur,
     options: Options,
+    /// The lenses recovered from the last blur region (glass), with the region they came from.
+    glass_shapes: Mutex<Option<GlassShapesCache>>,
+}
+
+#[derive(Debug)]
+struct GlassShapesCache {
+    rects: Arc<Vec<Rectangle<i32, Logical>>>,
+    shapes: Arc<Vec<GlassShape>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Options {
     pub blur: bool,
     pub xray: bool,
+    pub glass: bool,
     pub noise: Option<f64>,
     pub saturation: Option<f64>,
+    pub tint: Option<niri_config::Color>,
 }
 
 impl Options {
     fn is_visible(&self) -> bool {
         self.xray
             || self.blur
+            || self.glass
             || self.noise.is_some_and(|x| x > 0.)
             || self.saturation.is_some_and(|x| x != 1.)
+            || self.tint.is_some_and(|c| c.a > 0.)
     }
 }
 
@@ -89,6 +102,7 @@ impl BackgroundEffect {
             corner_radius: CornerRadius::default(),
             blur_config: niri_config::Blur::default(),
             options: Options::default(),
+            glass_shapes: Mutex::new(None),
         }
     }
 
@@ -121,16 +135,31 @@ impl BackgroundEffect {
             effect.blur == Some(true)
         };
 
+        // Glass bends what's right behind the surface: it needs the captured framebuffer (not
+        // xray) and the lenses from the surface's own blur region.
+        let glass = has_blur_region && effect.glass == Some(true);
+
+        // A tint is part of a veil over the blur (vibrancy): it applies only where the surface is
+        // blurred, and so does the rule's saturation then. Without that, a surface with nothing
+        // to blur right now (an empty region: no menu open) got the tint and the saturation over
+        // its whole area, the whole screen for a full-screen shell window.
+        let vibrancy = effect.tint.is_some();
         let mut options = Options {
             blur,
-            xray: effect.xray == Some(true),
+            xray: effect.xray == Some(true) && !glass,
+            glass,
             noise: effect.noise,
-            saturation: effect.saturation,
+            saturation: if vibrancy && !blur {
+                None
+            } else {
+                effect.saturation
+            },
+            tint: effect.tint.filter(|_| blur),
         };
 
         // If we have some background effect but xray wasn't explicitly set, default it to true
         // since it's cheaper.
-        if options.is_visible() && effect.xray.is_none() {
+        if options.is_visible() && effect.xray.is_none() && !glass {
             options.xray = true;
         }
 
@@ -179,6 +208,10 @@ impl BackgroundEffect {
             1.
         };
         let saturation = self.options.saturation.unwrap_or(saturation) as f32;
+        let tint = self
+            .options
+            .tint
+            .map_or([0.; 4], |c| [c.r, c.g, c.b, c.a]);
 
         if self.options.xray {
             let Some(xray) = ctx.xray else {
@@ -193,13 +226,33 @@ impl BackgroundEffect {
                 blur,
                 noise,
                 saturation,
+                tint,
                 &mut |elem| push(elem.into()),
             );
         } else {
             // Render non-xray effect.
+            let glass = if self.options.glass {
+                params.subregion.as_ref().map(|subregion| {
+                    let mut cache = self.glass_shapes.lock().unwrap();
+                    let shapes = match &*cache {
+                        Some(c) if Arc::ptr_eq(&c.rects, &subregion.rects) => c.shapes.clone(),
+                        _ => {
+                            let shapes = Arc::new(shapes_from_rects(&subregion.rects));
+                            *cache = Some(GlassShapesCache {
+                                rects: subregion.rects.clone(),
+                                shapes: shapes.clone(),
+                            });
+                            shapes
+                        }
+                    };
+                    (self.blur_config.glass, shapes)
+                })
+            } else {
+                None
+            };
             let elem = self
                 .nonxray
-                .render(ns, params, blur_options, noise, saturation);
+                .render(ns, params, blur_options, noise, saturation, tint, glass);
             push(elem.into());
         }
     }

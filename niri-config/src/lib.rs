@@ -2169,6 +2169,16 @@ mod tests {
                 offset: 3.0,
                 noise: 0.02,
                 saturation: 1.5,
+                glass: Glass {
+                    thickness: 62.0,
+                    bezel: 26.0,
+                    ior: 1.5,
+                    dispersion: 0.06,
+                    specular: 0.21,
+                    light_angle: 0.0,
+                    frost: 0.25,
+                    frost_large: 1.0,
+                },
             },
             gestures: Gestures {
                 dnd_edge_view_scroll: DndEdgeViewScroll {
@@ -2413,8 +2423,10 @@ mod tests {
                     background_effect: BackgroundEffectRule {
                         xray: None,
                         blur: None,
+                        glass: None,
                         noise: None,
                         saturation: None,
+                        tint: None,
                     },
                     popups: PopupsRule {
                         opacity: None,
@@ -2422,8 +2434,10 @@ mod tests {
                         background_effect: BackgroundEffectRule {
                             xray: None,
                             blur: None,
+                            glass: None,
                             noise: None,
                             saturation: None,
+                            tint: None,
                         },
                     },
                 },
@@ -2468,8 +2482,10 @@ mod tests {
                     background_effect: BackgroundEffectRule {
                         xray: None,
                         blur: None,
+                        glass: None,
                         noise: None,
                         saturation: None,
+                        tint: None,
                     },
                     popups: PopupsRule {
                         opacity: None,
@@ -2477,8 +2493,10 @@ mod tests {
                         background_effect: BackgroundEffectRule {
                             xray: None,
                             blur: None,
+                            glass: None,
                             noise: None,
                             saturation: None,
+                            tint: None,
                         },
                     },
                 },

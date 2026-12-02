@@ -79,6 +79,7 @@ pub struct XrayElement {
     blur: bool,
     noise: f32,
     saturation: f32,
+    tint: [f32; 4],
     bg_color: Color32F,
     program: Option<GlesTexProgram>,
 }
@@ -101,6 +102,7 @@ impl Xray {
         blur: bool,
         noise: f32,
         saturation: f32,
+        tint: [f32; 4],
         push: &mut dyn FnMut(XrayElement),
     ) {
         let program = Shaders::get(ctx.renderer).postprocess_and_clip.clone();
@@ -199,6 +201,7 @@ impl Xray {
                     blur,
                     noise,
                     saturation,
+                    tint,
                     bg_color: *bg_color,
                     program: program.clone(),
                 };
@@ -249,6 +252,7 @@ impl Xray {
                 blur,
                 noise,
                 saturation,
+                tint,
                 bg_color: self.backdrop_color,
                 program: program.clone(),
             };
@@ -258,7 +262,7 @@ impl Xray {
 }
 
 impl XrayElement {
-    fn compute_uniforms(&self) -> [Uniform<'static>; 7] {
+    fn compute_uniforms(&self) -> [Uniform<'static>; 8] {
         [
             Uniform::new("niri_scale", self.scale),
             Uniform::new("geo_size", <[f32; 2]>::from(self.clip_geo_size)),
@@ -266,6 +270,7 @@ impl XrayElement {
             mat3_uniform("input_to_geo", self.input_to_clip_geo),
             Uniform::new("noise", self.noise),
             Uniform::new("saturation", self.saturation),
+            Uniform::new("backdrop_tint", self.tint),
             Uniform::new("bg_color", self.bg_color.components()),
         ]
     }

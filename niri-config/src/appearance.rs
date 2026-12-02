@@ -1028,6 +1028,84 @@ pub struct Blur {
     pub offset: f64,
     pub noise: f64,
     pub saturation: f64,
+    pub glass: Glass,
+}
+
+/// Liquid glass, for surfaces with `background-effect { glass true; }`: each rounded shape of the
+/// blur region is a slab of glass with a convex squircle bezel. Light from what's behind is traced
+/// through it (Snell's law): the flat middle shows the backdrop as it is, the bezel bends it, the
+/// colours split a little, the steep rim reflects more and lets less through (Fresnel), and a light
+/// catches it. Thickness and bezel are for a shape 100 px on its short side: smaller ones are
+/// thinner, larger ones thicker (as Apple's glass gets more pronounced lensing as it grows).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Glass {
+    /// Height of the glass, in logical pixels: how strongly the bezel bends what's behind.
+    pub thickness: f64,
+    /// Width of the curved band along the edge, in logical pixels.
+    pub bezel: f64,
+    /// Refractive index of the glass (1.5 = window glass).
+    pub ior: f64,
+    /// How far the red and blue indices sit from `ior`: the colour fringes in the bezel.
+    pub dispersion: f64,
+    /// Strength of the light reflected by the bezel.
+    pub specular: f64,
+    /// Where that light comes from, in degrees clockwise from straight up.
+    pub light_angle: f64,
+    /// How much of the blurred backdrop small shapes show (0 = sharp, 1 = the blur).
+    pub frost: f64,
+    /// The same for large shapes (Apple's bigger glass scatters light more softly).
+    pub frost_large: f64,
+}
+
+impl Default for Glass {
+    fn default() -> Self {
+        Self {
+            thickness: 62.,
+            bezel: 26.,
+            ior: 1.5,
+            dispersion: 0.06,
+            specular: 0.21,
+            light_angle: 0.,
+            frost: 0.25,
+            frost_large: 1.,
+        }
+    }
+}
+
+#[derive(knuffel::Decode, Debug, Default, Clone, Copy, PartialEq)]
+pub struct GlassPart {
+    #[knuffel(child, unwrap(argument))]
+    pub thickness: Option<FloatOrInt<0, 200>>,
+    #[knuffel(child, unwrap(argument))]
+    pub bezel: Option<FloatOrInt<0, 200>>,
+    #[knuffel(child, unwrap(argument))]
+    pub ior: Option<FloatOrInt<1, 3>>,
+    #[knuffel(child, unwrap(argument))]
+    pub dispersion: Option<FloatOrInt<0, 1>>,
+    #[knuffel(child, unwrap(argument))]
+    pub specular: Option<FloatOrInt<0, 1>>,
+    #[knuffel(child, unwrap(argument))]
+    pub light_angle: Option<FloatOrInt<-360, 360>>,
+    #[knuffel(child, unwrap(argument))]
+    pub frost: Option<FloatOrInt<0, 1>>,
+    #[knuffel(child, unwrap(argument))]
+    pub frost_large: Option<FloatOrInt<0, 1>>,
+}
+
+impl MergeWith<GlassPart> for Glass {
+    fn merge_with(&mut self, part: &GlassPart) {
+        merge!(
+            (self, part),
+            thickness,
+            bezel,
+            ior,
+            dispersion,
+            specular,
+            light_angle,
+            frost,
+            frost_large
+        );
+    }
 }
 
 impl Default for Blur {
@@ -1038,6 +1116,7 @@ impl Default for Blur {
             offset: 3.,
             noise: 0.02,
             saturation: 1.5,
+            glass: Glass::default(),
         }
     }
 }
@@ -1056,6 +1135,8 @@ pub struct BlurPart {
     pub noise: Option<FloatOrInt<0, 1000>>,
     #[knuffel(child, unwrap(argument))]
     pub saturation: Option<FloatOrInt<0, 1000>>,
+    #[knuffel(child)]
+    pub glass: Option<GlassPart>,
 }
 
 impl MergeWith<BlurPart> for Blur {
@@ -1067,6 +1148,9 @@ impl MergeWith<BlurPart> for Blur {
 
         merge_clone!((self, part), passes);
         merge!((self, part), offset, noise, saturation);
+        if let Some(glass) = &part.glass {
+            self.glass.merge_with(glass);
+        }
     }
 }
 
@@ -1077,9 +1161,13 @@ pub struct BackgroundEffectRule {
     #[knuffel(child, unwrap(argument))]
     pub blur: Option<bool>,
     #[knuffel(child, unwrap(argument))]
+    pub glass: Option<bool>,
+    #[knuffel(child, unwrap(argument))]
     pub noise: Option<FloatOrInt<0, 1000>>,
     #[knuffel(child, unwrap(argument))]
     pub saturation: Option<FloatOrInt<0, 1000>>,
+    #[knuffel(child)]
+    pub tint: Option<Color>,
 }
 
 /// Resolved background effect rule.
@@ -1100,13 +1188,22 @@ pub struct BackgroundEffect {
     /// - `Some(true)`: always blur
     pub blur: Option<bool>,
 
+    /// Whether to draw the background as liquid glass (blur's `glass` settings): needs a blur
+    /// region from the surface, whose rounded rectangles become the lenses.
+    pub glass: Option<bool>,
+
     pub noise: Option<f64>,
     pub saturation: Option<f64>,
+
+    /// A colour mixed into the backdrop before `saturation` (its alpha = how much): part of a
+    /// surface's veil drawn here, so vibrancy saturates it along with what's behind instead of the
+    /// saturated backdrop clipping before the surface's own veil is laid over it.
+    pub tint: Option<Color>,
 }
 
 impl MergeWith<BackgroundEffectRule> for BackgroundEffect {
     fn merge_with(&mut self, part: &BackgroundEffectRule) {
-        merge_clone_opt!((self, part), xray, blur);
+        merge_clone_opt!((self, part), xray, blur, glass);
 
         if let Some(x) = part.noise {
             self.noise = Some(x.0);
@@ -1114,6 +1211,10 @@ impl MergeWith<BackgroundEffectRule> for BackgroundEffect {
 
         if let Some(x) = part.saturation {
             self.saturation = Some(x.0);
+        }
+
+        if let Some(x) = part.tint {
+            self.tint = Some(x);
         }
     }
 }

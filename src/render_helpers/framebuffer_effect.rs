@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::sync::Once;
+use std::sync::{Arc, Once};
 
 use glam::{Mat3, Vec2};
 use niri_config::CornerRadius;
@@ -17,6 +17,7 @@ use smithay::utils::{Buffer, Logical, Physical, Rectangle, Scale, Transform};
 use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
 use crate::render_helpers::background_effect::RenderParams;
 use crate::render_helpers::blur::{Blur, BlurOptions};
+use crate::render_helpers::glass::GlassShape;
 use crate::render_helpers::renderer::AsGlesFrame as _;
 use crate::render_helpers::shaders::{mat3_uniform, Shaders};
 use crate::utils::region::TransformedRegion;
@@ -39,6 +40,10 @@ pub struct FramebufferEffectElement {
     blur_options: Option<BlurOptions>,
     noise: f32,
     saturation: f32,
+    tint: [f32; 4],
+    /// Liquid glass: its settings and the lenses (surface-local, logical; placed through
+    /// `subregion`'s transform).
+    glass: Option<(niri_config::Glass, Arc<Vec<GlassShape>>)>,
 }
 
 #[derive(Debug)]
@@ -69,6 +74,8 @@ impl FramebufferEffect {
         blur_options: Option<BlurOptions>,
         noise: f32,
         saturation: f32,
+        tint: [f32; 4],
+        glass: Option<(niri_config::Glass, Arc<Vec<GlassShape>>)>,
     ) -> FramebufferEffectElement {
         let (clip_geo, corner_radius) = params
             .clip
@@ -90,16 +97,73 @@ impl FramebufferEffect {
             blur_options,
             noise,
             saturation,
+            tint,
+            glass,
         }
     }
 }
 
 impl FramebufferEffectElement {
+    fn input_to_geo(&self, crop: Rectangle<f64, Logical>, transform: Transform) -> Mat3 {
+        let offset = crop.loc - (self.clip_geo.loc - self.geometry.loc);
+        let offset = Vec2::new(offset.x as f32, offset.y as f32);
+        let crop_size = Vec2::new(crop.size.w as f32, crop.size.h as f32);
+        let clip_size = Vec2::new(self.clip_geo.size.w as f32, self.clip_geo.size.h as f32);
+        let input_to_clip_geo =
+            Mat3::from_scale(crop_size / clip_size) * Mat3::from_translation(offset / crop_size);
+        let transform_mat = Mat3::from_translation(Vec2::new(0.5, 0.5))
+            * transform.matrix()
+            * Mat3::from_translation(Vec2::new(-0.5, -0.5));
+        input_to_clip_geo * transform_mat
+    }
+
+    /// Uniforms of the glass shader for one lens (`shape` in clip-geo-relative logical px).
+    /// Thickness and bezel are set for a shape 100 px on its short side and scale with the
+    /// fourth root of its size (the square root took small glass like a dock down to a faint
+    /// bend; the fourth root keeps Apple's lensing measured at 148 px with the defaults and gives
+    /// a 70 px dock 0.91 of it instead of 0.84); frost goes from `frost` (small) to
+    /// `frost_large` (large).
+    fn glass_uniforms(
+        &self,
+        input_to_geo: Mat3,
+        glass: &niri_config::Glass,
+        shape: [f32; 4],
+        radius: f32,
+    ) -> [Uniform<'static>; 18] {
+        let clip_geo_size = (self.clip_geo.size.w as f32, self.clip_geo.size.h as f32);
+        let short = shape[2].min(shape[3]).max(1.);
+        let k = (short / 100.).powf(0.25).clamp(0.5, 1.6);
+        let large = ((short - 60.) / (240. - 60.)).clamp(0., 1.);
+        let large = large * large * (3. - 2. * large);
+        let frost = glass.frost as f32 + (glass.frost_large as f32 - glass.frost as f32) * large;
+        let a = (glass.light_angle as f32).to_radians();
+        [
+            Uniform::new("niri_scale", self.scale),
+            Uniform::new("geo_size", clip_geo_size),
+            mat3_uniform("input_to_geo", input_to_geo),
+            mat3_uniform("geo_to_input", input_to_geo.inverse()),
+            Uniform::new("shape", shape),
+            Uniform::new("shape_radius", radius),
+            Uniform::new("thickness", glass.thickness as f32 * k),
+            Uniform::new("bezel", glass.bezel as f32 * k),
+            Uniform::new("ior", glass.ior as f32),
+            Uniform::new("dispersion", glass.dispersion as f32),
+            Uniform::new("specular", glass.specular as f32),
+            Uniform::new("light_dir", (a.sin(), -a.cos())),
+            Uniform::new("frost", frost),
+            Uniform::new("tex_sharp", 1i32),
+            Uniform::new("noise", self.noise),
+            Uniform::new("saturation", self.saturation),
+            Uniform::new("backdrop_tint", self.tint),
+            Uniform::new("bg_color", [0f32, 0., 0., 0.]),
+        ]
+    }
+
     fn compute_uniforms(
         &self,
         crop: Rectangle<f64, Logical>,
         transform: Transform,
-    ) -> [Uniform<'static>; 7] {
+    ) -> [Uniform<'static>; 8] {
         let offset = crop.loc - (self.clip_geo.loc - self.geometry.loc);
         let offset = Vec2::new(offset.x as f32, offset.y as f32);
         let crop_size = Vec2::new(crop.size.w as f32, crop.size.h as f32);
@@ -124,8 +188,121 @@ impl FramebufferEffectElement {
             mat3_uniform("input_to_geo", input_to_clip_geo),
             Uniform::new("noise", self.noise),
             Uniform::new("saturation", self.saturation),
+            Uniform::new("backdrop_tint", self.tint),
             Uniform::new("bg_color", [0f32, 0., 0., 0.]),
         ]
+    }
+}
+
+impl FramebufferEffectElement {
+    /// Draws each lens with the glass shader, in its bounding box (+1 px for the antialiased
+    /// edge) rather than the region's stairs.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_glass(
+        &self,
+        frame: &mut GlesFrame<'_, '_>,
+        glass: &niri_config::Glass,
+        shapes: &[GlassShape],
+        subregion: &TransformedRegion,
+        sharp: &GlesTexture,
+        texture: &GlesTexture,
+        program: &smithay::backend::renderer::gles::GlesTexProgram,
+        src: Rectangle<f64, Buffer>,
+        dst: Rectangle<i32, Physical>,
+        clamped_dst: Rectangle<i32, Physical>,
+        clamp_offset: smithay::utils::Point<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+    ) -> Result<(), GlesError> {
+        let src_loc = src.loc.to_logical(1., Transform::Normal, &src.size);
+        let dst_to_src = src.size / dst.size.to_f64();
+        let crop = Rectangle::new(
+            src_loc + clamp_offset.to_f64().upscale(dst_to_src).to_logical(1.),
+            clamped_dst.size.to_f64().upscale(dst_to_src).to_logical(1.),
+        );
+        let input_to_geo = self.input_to_geo(crop, frame.transformation());
+
+        let mut filter_crop = src.to_logical(1., Transform::Normal, &src.size);
+        filter_crop.loc += self.geometry.loc;
+
+        // The sharp backdrop on texture unit 1 (the blurred one, `tex`, goes on unit 0).
+        frame.with_context(|gl| unsafe {
+            gl.ActiveTexture(ffi::TEXTURE1);
+            gl.BindTexture(ffi::TEXTURE_2D, sharp.tex_id());
+            gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_MIN_FILTER, ffi::LINEAR as i32);
+            gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_MAG_FILTER, ffi::LINEAR as i32);
+            gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, ffi::CLAMP_TO_EDGE as i32);
+            gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_T, ffi::CLAMP_TO_EDGE as i32);
+            gl.ActiveTexture(ffi::TEXTURE0);
+        })?;
+
+        let mut result = Ok(());
+        let mut filtered = Vec::new();
+        for shape in shapes {
+            // Its box, one logical px bigger all round, as a one-rect region.
+            let bbox = Rectangle::<i32, Logical>::new(
+                (shape.x as i32 - 1, shape.y as i32 - 1).into(),
+                (shape.w as i32 + 2, shape.h as i32 + 2).into(),
+            );
+            let region = TransformedRegion {
+                rects: Arc::new(vec![bbox]),
+                scale: subregion.scale,
+                offset: subregion.offset,
+            };
+            filtered.clear();
+            region.filter_damage(filter_crop, dst, damage, &mut filtered);
+            if clamped_dst != dst {
+                let r = Rectangle::new(clamp_offset, clamped_dst.size);
+                filtered.retain_mut(|d| {
+                    if let Some(mut c) = d.intersection(r) {
+                        c.loc -= clamp_offset;
+                        *d = c;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+            if filtered.is_empty() {
+                continue;
+            }
+
+            // The lens in clip-geo-relative logical px.
+            let sx = subregion.scale.x;
+            let sy = subregion.scale.y;
+            let x = shape.x * sx + subregion.offset.x - self.clip_geo.loc.x;
+            let y = shape.y * sy + subregion.offset.y - self.clip_geo.loc.y;
+            let w = shape.w * sx;
+            let h = shape.h * sy;
+            let uniforms = self.glass_uniforms(
+                input_to_geo,
+                glass,
+                [x as f32, y as f32, w as f32, h as f32],
+                (shape.radius * sx.min(sy)) as f32,
+            );
+
+            result = frame.render_texture_from_to(
+                texture,
+                Rectangle::from_size(texture.size().to_f64()),
+                clamped_dst,
+                &filtered,
+                &[],
+                frame.transformation().invert(),
+                1.,
+                Some(program),
+                &uniforms,
+            );
+            if result.is_err() {
+                break;
+            }
+        }
+
+        frame.with_context(|gl| unsafe {
+            gl.ActiveTexture(ffi::TEXTURE1);
+            gl.BindTexture(ffi::TEXTURE_2D, 0);
+            gl.ActiveTexture(ffi::TEXTURE0);
+        })?;
+
+        result
     }
 }
 
@@ -357,6 +534,19 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
             None => return Ok(()),
         };
         let clamp_offset = clamped_dst.loc - dst.loc;
+
+        if let (Some((glass, shapes)), Some(subregion), Some(sharp)) =
+            (&self.glass, &self.subregion, &inner.framebuffer)
+        {
+            if let Some(program) = Shaders::get_from_frame(frame).glass.clone() {
+                let sharp = sharp.clone();
+                let texture = texture.clone();
+                return self.draw_glass(
+                    frame, glass, shapes, subregion, &sharp, &texture, &program, src, dst,
+                    clamped_dst, clamp_offset, damage,
+                );
+            }
+        }
 
         // Filter damage by subregion, reusing the stored Vec to avoid allocation.
         let filtered = &mut inner.subregion_damage;

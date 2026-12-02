@@ -1,5 +1,8 @@
 uniform float noise;
 uniform float saturation;
+// A colour mixed into the backdrop before saturation (alpha = how much): the part of a surface's veil
+// that macOS-style vibrancy saturates along with what's behind (see background-effect `tint`).
+uniform vec4 backdrop_tint;
 uniform vec4 bg_color;
 
 // Sin-less white noise by David Hoskins (MIT License).
@@ -16,6 +19,10 @@ vec3 saturate(vec3 color, float sat) {
 }
 
 vec4 postprocess(vec4 color) {
+    if (backdrop_tint.a > 0.0) {
+        color.rgb = mix(color.rgb, backdrop_tint.rgb * color.a, backdrop_tint.a);
+    }
+
     if (saturation != 1.0) {
         color.rgb = saturate(color.rgb, saturation);
     }
