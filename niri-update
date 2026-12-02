@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# niri-update: rebuilds niri from the latest upstream code with this fork's changes on top
+# (branch `custom`), and installs it as /usr/local/bin/niri. See FORK.md for how to use it.
+#
+# Everything runs inside main(), called on the last line: the rebase below rewrites this very
+# file, and bash reads a script as it goes, so a top-level script could run a mix of the old and
+# new versions. A function is read whole before anything runs.
+
+main() {
+  set -euo pipefail
+  local repo branch bin head size
+  repo=$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")
+  branch=custom
+  bin=/usr/local/bin/niri
+  cd "$repo"
+
+  if ! git diff --quiet || ! git diff --cached --quiet; then
+    echo "niri-update: $repo has uncommitted changes; commit or stash them first." >&2
+    exit 1
+  fi
+
+  git fetch -q upstream main
+  git switch -q "$branch"
+  if ! git rebase -q upstream/main; then
+    git rebase --abort
+    echo "niri-update: a change of ours no longer applies to the latest niri (upstream changed that code)." >&2
+    echo "Nothing was installed; the current build stays. Redo the change, or go back to the" >&2
+    echo "package's niri with: sudo rm $bin" >&2
+    exit 1
+  fi
+  git push -q --force-with-lease origin "$branch"
+  git push -q origin upstream/main:refs/heads/main
+
+  # Only the fork's own files (FORK.md, this script) left on top = upstream has every change.
+  if git diff --quiet upstream/main HEAD -- . ':!FORK.md' ':!niri-update'; then
+    echo "niri-update: upstream niri now contains all our changes. Removing our build."
+    sudo rm -f "$bin"
+    echo "Done: log out and back in to use the package's niri (keep it updated with sudo dnf upgrade)."
+    exit 0
+  fi
+
+  # niri's version names the commit it was built from: nothing new = nothing to do.
+  head=$(git rev-parse --short HEAD)
+  if [ -x "$bin" ] && "$bin" --version | grep -q "g$head)"; then
+    echo "niri-update: already up to date ($("$bin" --version))."
+    exit 0
+  fi
+
+  # --locked: upstream's exact dependency versions. Not stripped: niri's line tables stay so a
+  # crash logs a readable backtrace in the journal (they cost disk only, never memory).
+  cargo build --release --locked
+  sudo install -m 755 target/release/niri "$bin"
+  echo "Installed $("$bin" --version). Log out and back in to use it."
+
+  size=$(du -sm target | cut -f1)
+  if [ "$size" -gt 10000 ]; then
+    echo "(The build folder is ${size} MB; 'cargo clean' in $repo frees it, the next build takes ~10 min.)"
+  fi
+}
+
+main "$@"
