@@ -6,7 +6,7 @@ use smithay::wayland::background_effect::{
     self, BackgroundEffectSurfaceCachedState, ExtBackgroundEffectHandler,
 };
 use smithay::wayland::compositor::{
-    add_post_commit_hook, with_states, RegionAttributes, SurfaceData,
+    add_post_commit_hook, with_states, RectangleKind, RegionAttributes, SurfaceData,
 };
 
 use crate::niri::State;
@@ -24,6 +24,14 @@ struct CachedBlurRegionInner {
     dirty: bool,
     /// Whether the post-commit hook has been registered for this surface.
     hook_registered: bool,
+    /// The blur region of the last applied commit, as plain values (`None` = no blur region).
+    ///
+    /// `pending_dirty` is set when the request arrives, but a commit made before it can still be
+    /// waiting in the transaction queue (e.g. on a dmabuf blocker). That commit's post-commit hook then
+    /// consumes `pending_dirty` and the region is recomputed from the old state; the commit that really
+    /// carries the new region then finds nothing pending, and the old blur stays on screen until the next
+    /// region change. Comparing what each applied commit carries catches it.
+    applied: Option<Vec<(bool, Rectangle<i32, Logical>)>>,
     /// Cached non-overlapping rects in surface-local coordinates.
     ///
     /// `None` means there's no blur region.
@@ -71,6 +79,38 @@ fn recompute_blur_region(states: &SurfaceData, inner: &mut CachedBlurRegionInner
     inner.rects = None;
 }
 
+/// Records the blur region of the surface's current (applied) state in `inner.applied` and returns
+/// whether it differs from the one recorded before. Allocates only when it changed: the hook runs on
+/// every commit, and an animating surface commits every frame.
+fn note_applied_blur_region(states: &SurfaceData, inner: &mut CachedBlurRegionInner) -> bool {
+    let cached = &states.cached_state;
+    if !cached.has::<BackgroundEffectSurfaceCachedState>() {
+        return inner.applied.take().is_some();
+    }
+    let mut guard = cached.get::<BackgroundEffectSurfaceCachedState>();
+    let current = guard.current().blur_region.as_ref();
+    let same = match (&inner.applied, current) {
+        (None, None) => true,
+        (Some(applied), Some(region)) => {
+            applied.len() == region.rects.len()
+                && applied.iter().zip(&region.rects).all(|((add, a), (kind, b))| {
+                    *add == matches!(kind, RectangleKind::Add) && a == b
+                })
+        }
+        _ => false,
+    };
+    if !same {
+        inner.applied = current.map(|region| {
+            region
+                .rects
+                .iter()
+                .map(|(kind, rect)| (matches!(kind, RectangleKind::Add), *rect))
+                .collect()
+        });
+    }
+    !same
+}
+
 fn mark_blur_region_pending_dirty(wl_surface: &WlSurface) {
     let register_hook = with_states(wl_surface, |states| {
         let cache = states
@@ -92,7 +132,8 @@ fn mark_blur_region_pending_dirty(wl_surface: &WlSurface) {
             with_states(surface, |states| {
                 if let Some(cache) = states.data_map.get::<CachedBlurRegionUserData>() {
                     let mut guard = cache.0.lock().unwrap();
-                    if guard.pending_dirty {
+                    let changed = note_applied_blur_region(states, &mut guard);
+                    if guard.pending_dirty || changed {
                         guard.pending_dirty = false;
                         guard.dirty = true;
 
